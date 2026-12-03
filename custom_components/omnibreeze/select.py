@@ -6,7 +6,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .command import async_send_command
 from .const import DOMAIN
+
+PARALLEL_UPDATES = 0
 
 
 MODE_TO_VALUE = {
@@ -126,12 +129,7 @@ class OmniBreezeModeSelect(OmniBreezeBaseSelect):
     async def async_select_option(self, option: str) -> None:
         action = MODE_TO_ACTION[option]
 
-        await self.hass.async_add_executor_job(
-            self.api.send_action,
-            self.device,
-            action,
-        )
-        await self.coordinator.async_request_refresh()
+        await async_send_command(self, action)
 
 
 class OmniBreezeCountdownSelect(OmniBreezeBaseSelect):
@@ -157,9 +155,4 @@ class OmniBreezeCountdownSelect(OmniBreezeBaseSelect):
     async def async_select_option(self, option: str) -> None:
         action = COUNTDOWN_TO_ACTION[option]
 
-        await self.hass.async_add_executor_job(
-            self.api.send_action,
-            self.device,
-            action,
-        )
-        await self.coordinator.async_request_refresh()
+        await async_send_command(self, action)

@@ -199,6 +199,9 @@ Current options:
 * Auto mute fan sound on startup
 * Show diagnostic sensors
 * Fan speed count
+* Maximum command attempts (1–10, defaults to 10)
+
+For the command reliability test build, see the [manual installation and physical test guide](docs/command-reliability.md).
 
 ## Fan speed count
 
