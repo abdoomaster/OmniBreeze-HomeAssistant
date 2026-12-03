@@ -10,16 +10,19 @@ from homeassistant.core import HomeAssistant, callback
 
 from .api import OmniBreezeApi
 from .const import (
+    CONF_COMMAND_ATTEMPTS,
     CONF_EMAIL,
     CONF_PASSWORD,
     CONF_USER_DOMAIN,
     CONF_USER_DOMAIN_SECRET,
     CONF_FAN_SPEED_COUNT,
+    DEFAULT_COMMAND_ATTEMPTS,
     DEFAULT_USER_DOMAIN,
     DEFAULT_USER_DOMAIN_SECRET,
     DEFAULT_FAN_SPEED_COUNT,
     MIN_FAN_SPEED_COUNT,
     MAX_FAN_SPEED_COUNT,
+    MAX_COMMAND_ATTEMPTS,
     DOMAIN,
 )
 
@@ -114,6 +117,12 @@ class OmniBreezeOptionsFlow(config_entries.OptionsFlow):
                     vol.Coerce(int),
                     vol.Range(min=MIN_FAN_SPEED_COUNT, max=MAX_FAN_SPEED_COUNT),
                 ),
+                vol.Optional(
+                    CONF_COMMAND_ATTEMPTS,
+                    default=self.config_entry.options.get(
+                        CONF_COMMAND_ATTEMPTS, DEFAULT_COMMAND_ATTEMPTS
+                    ),
+                ): vol.All(vol.Coerce(int), vol.Range(min=1, max=MAX_COMMAND_ATTEMPTS)),
             }
         )
 

@@ -1,5 +1,4 @@
 from __future__ import annotations
-import asyncio
 from typing import Any
 
 from homeassistant.components.fan import FanEntity, FanEntityFeature
@@ -9,7 +8,10 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import OmniBreezeDevice
+from .command import async_send_command
 from .const import DOMAIN
+
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
@@ -94,32 +96,6 @@ class OmniBreezeFan(CoordinatorEntity, FanEntity):
             "firmware": self.state_data.get("firmware"),
         }
 
-    async def _async_refresh_current_state(self) -> None:
-        """Refresh current state before sending commands.
-
-        This helps when the physical remote was used and HA/dashboard still
-        thinks the fan is on.
-        """
-        await self.coordinator.async_request_refresh()
-
-    async def _async_mute_if_running(self) -> bool:
-        """Turn sound off whenever the device reports sound on.
-
-        The Wi-Fi module stays online even when fan power is off, and testing
-        confirmed sound_off is accepted while the fan is off.
-        """
-        if self.state_data.get("sound") != "on":
-            return False
-
-        await self.hass.async_add_executor_job(
-            self.api.send_action,
-            self.device,
-            "sound_off",
-        )
-        await asyncio.sleep(0.2)
-        await self.coordinator.async_request_refresh()
-        return True
-
     async def async_turn_on(
         self,
         percentage: int | None = None,
@@ -129,98 +105,20 @@ class OmniBreezeFan(CoordinatorEntity, FanEntity):
         if percentage is not None:
             await self.async_set_percentage(percentage)
             return
-
-        await self._async_refresh_current_state()
-
-        if self.is_on:
-            await self._async_mute_if_running()
-            return
-
-        await self.hass.async_add_executor_job(
-            self.api.send_action,
-            self.device,
-            "on",
-        )
-
-        await asyncio.sleep(0.7)
-        await self.coordinator.async_request_refresh()
-
-        if self.is_on:
-            await self._async_mute_if_running()
+        await async_send_command(self, "on", mute=True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._async_refresh_current_state()
-
-        # If the physical remote already turned the fan off, update HA and
-        # still mute sound if the Wi-Fi module reports sound on.
-        if not self.is_on:
-            await self._async_mute_if_running()
-            self.async_write_ha_state()
-            return
-
-        await self.hass.async_add_executor_job(
-            self.api.send_action,
-            self.device,
-            "off",
-        )
-        await self.coordinator.async_request_refresh()
+        await async_send_command(self, "off", mute=True)
 
     async def async_set_percentage(self, percentage: int) -> None:
-        await self._async_refresh_current_state()
-
         if percentage <= 0:
             await self.async_turn_off()
             return
 
-        was_off = not self.is_on
-
-        # Mute immediately if sound is on, even when fan power is off.
-        await self._async_mute_if_running()
-
         speed = round((percentage / 100) * self._attr_speed_count)
         speed = max(1, min(self._attr_speed_count, speed))
-        action = f"speed:{speed}"
-
-        await self.hass.async_add_executor_job(
-            self.api.send_action,
-            self.device,
-            action,
-        )
-
-        # OmniBreeze quirk:
-        # If speed is selected while off, the fan may beep but stay off.
-        # Send speed first, then power on.
-        if was_off:
-            await asyncio.sleep(0.5)
-            await self.hass.async_add_executor_job(
-                self.api.send_action,
-                self.device,
-                "on",
-            )
-
-        await asyncio.sleep(0.7)
-        await self.coordinator.async_request_refresh()
-
-        if self.is_on:
-            await self._async_mute_if_running()
+        await async_send_command(self, f"speed:{speed}", mute=True)
 
     async def async_oscillate(self, oscillating: bool) -> None:
-        await self._async_refresh_current_state()
-
-        # If remote control already turned the fan off, update HA, but still
-        # mute sound if the Wi-Fi module reports sound on.
-        if not self.is_on:
-            await self._async_mute_if_running()
-            self.async_write_ha_state()
-            return
-
-        await self._async_mute_if_running()
-
         action = "osc_on" if oscillating else "osc_off"
-
-        await self.hass.async_add_executor_job(
-            self.api.send_action,
-            self.device,
-            action,
-        )
-        await self.coordinator.async_request_refresh()
+        await async_send_command(self, action, mute=True)

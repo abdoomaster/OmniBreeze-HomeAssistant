@@ -3,13 +3,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import random
-import socket
 import secrets
 import ssl
 import string
 import time
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any
 
 import httpx
@@ -17,7 +18,40 @@ import websocket
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 
-from .const import API_BASE, MQTT_URL
+from .const import API_BASE, DEFAULT_COMMAND_ATTEMPTS, MAX_COMMAND_ATTEMPTS, MQTT_URL
+
+_LOGGER = logging.getLogger(__name__)
+
+COMMAND_TIMEOUT = 35.0
+AUTH_TIMEOUT = 4.0
+MQTT_TIMEOUT = 1.75
+VERIFY_TIMEOUT = 1.5
+VERIFY_INTERVAL = 0.2
+MAX_RETRY_DELAY = 0.35
+MUTE_TIMEOUT = 2.5
+
+REPORT_PROPERTIES = {
+    "power": "switch",
+    "speed": "wind_speed",
+    "oscillation": "swing_wind",
+    "sound": "sound",
+    "light": "screen_display",
+    "countdown": "countdown",
+    "mode": "working_mode",
+}
+CONTROL_PROPERTIES = {
+    0x0008: ("power", "off"),
+    0x0009: ("power", "on"),
+    0x0012: ("mode", None),
+    0x001A: ("speed", None),
+    0x0028: ("oscillation", "off"),
+    0x0029: ("oscillation", "on"),
+    0x0068: ("sound", "off"),
+    0x0069: ("sound", "on"),
+    0x0078: ("light", "off"),
+    0x0079: ("light", "on"),
+    0x00B2: ("countdown", None),
+}
 
 
 ACTIONS = {
@@ -63,6 +97,17 @@ class OmniBreezeApiError(Exception):
     pass
 
 
+class OmniBreezeCommandError(OmniBreezeApiError):
+    """A command could not be confirmed within its retry budget."""
+
+
+def remaining_time(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("deadline reached")
+    return remaining
+
+
 class OmniBreezeApi:
     def __init__(
         self,
@@ -70,11 +115,14 @@ class OmniBreezeApi:
         password: str,
         user_domain: str,
         user_domain_secret: str,
+        command_attempts: int = DEFAULT_COMMAND_ATTEMPTS,
     ) -> None:
         self.email = email
         self.password = password
         self.user_domain = user_domain
         self.user_domain_secret = user_domain_secret
+        self.command_attempts = max(1, min(command_attempts, MAX_COMMAND_ATTEMPTS))
+        self._auth_lock = Lock()
 
         self.access_token: str | None = None
         self.expiration_time: int = 0
@@ -149,38 +197,51 @@ class OmniBreezeApi:
 
         return headers
 
-    def login(self) -> None:
+    def login(self, timeout: float = 20) -> None:
         url = f"{API_BASE}/v2/enduser/enduserapi/emailPwdLogin"
 
         headers = self.headers(auth=False)
         headers["content-type"] = "application/x-www-form-urlencoded"
 
-        with httpx.Client(http2=True, timeout=20) as client:
+        with httpx.Client(http2=True, timeout=timeout) as client:
             r = client.post(url, headers=headers, data=self.login_payload())
             r.raise_for_status()
             data = r.json()
 
-        if data.get("code") != 200:
-            raise OmniBreezeApiError(f"Login failed: {data}")
+        if not isinstance(data, dict) or data.get("code") != 200:
+            raise OmniBreezeApiError("Login failed")
 
-        token_data = data["data"]["accessToken"]
-        self.access_token = token_data["token"]
-        self.expiration_time = int(token_data["expirationTime"])
+        try:
+            token_data = data["data"]["accessToken"]
+            token = token_data["token"]
+            expiration_time = int(token_data["expirationTime"])
+        except (KeyError, TypeError, ValueError):
+            raise OmniBreezeApiError("Invalid login response") from None
+        if not isinstance(token, str) or not token:
+            raise OmniBreezeApiError("Invalid login response")
 
-        uid = self.jwt_payload(self.access_token).get("uid")
+        uid = self.jwt_payload(token).get("uid")
         if uid:
             self.uid = uid
+        self.access_token = token
+        self.expiration_time = expiration_time
 
-    def get_auth_header(self) -> str:
-        now = int(time.time())
+    def get_auth_header(self, timeout: float = 20) -> str:
+        if self.access_token and int(time.time()) <= self.expiration_time - 300:
+            return self.access_token
 
-        if not self.access_token or now > self.expiration_time - 300:
-            self.login()
-
-        if not self.access_token:
-            raise OmniBreezeApiError("No access token after login")
-
-        return self.access_token
+        # A refresh by one fan can also supply the token for another.
+        deadline = time.monotonic() + timeout
+        if not self._auth_lock.acquire(timeout=remaining_time(deadline)):
+            raise TimeoutError("authentication timed out")
+        try:
+            if not self.access_token or int(time.time()) > self.expiration_time - 300:
+                self.login(remaining_time(deadline))
+            if not self.access_token:
+                raise OmniBreezeApiError("No access token after login")
+            return self.access_token
+        finally:
+            self._auth_lock.release()
 
     def find_first_string_key(self, obj: Any, keys: list[str]) -> str | None:
         if isinstance(obj, dict):
@@ -283,32 +344,54 @@ class OmniBreezeApi:
         except Exception:
             return default
 
-    def get_business_attributes(self, device: OmniBreezeDevice) -> dict[str, Any]:
+    def _fetch_business_attributes(
+        self, device: OmniBreezeDevice, *, deadline: float | None = None
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         params = {
             "dk": device.device_key,
             "pk": device.product_key,
         }
 
-        with httpx.Client(http2=True, timeout=15) as client:
+        if deadline is None:
+            headers = self.headers()
+            timeout = 15
+        else:
+            headers = self.headers(auth=False)
+            headers["authorization"] = self.get_auth_header(remaining_time(deadline))
+            headers["cache-control"] = "no-cache"
+            timeout = remaining_time(deadline)
+
+        with httpx.Client(http2=True, timeout=timeout) as client:
             r = client.get(
                 f"{API_BASE}/v2/binding/enduserapi/getDeviceBusinessAttributes",
-                headers=self.headers(),
+                headers=headers,
                 params=params,
             )
             r.raise_for_status()
             data = r.json()
 
-        if data.get("code") != 200:
-            raise OmniBreezeApiError(f"Business attributes failed: {data}")
+        if not isinstance(data, dict) or data.get("code") != 200:
+            raise OmniBreezeApiError("Business attributes failed")
 
-        device_data = (data.get("data") or {}).get("deviceData") or {}
-        tsl_items = (data.get("data") or {}).get("customizeTslInfo") or []
+        details = data.get("data")
+        if not isinstance(details, dict):
+            raise OmniBreezeApiError("Invalid business attributes response")
+        device_data = details.get("deviceData") or {}
+        tsl_items = details.get("customizeTslInfo") or []
+        if not isinstance(device_data, dict) or not isinstance(tsl_items, list):
+            raise OmniBreezeApiError("Invalid business attributes response")
 
         attrs = {}
         for item in tsl_items:
-            code = item.get("resourceCode")
-            if code:
-                attrs[code] = item.get("resourceValce")
+            if isinstance(item, dict):
+                code = item.get("resourceCode")
+                if isinstance(code, str) and code:
+                    attrs[code] = item.get("resourceValce")
+
+        return attrs, device_data
+
+    def get_business_attributes(self, device: OmniBreezeDevice) -> dict[str, Any]:
+        attrs, device_data = self._fetch_business_attributes(device)
 
         mode_value = self.parse_int(
             attrs.get("working_mode"),
@@ -346,7 +429,7 @@ class OmniBreezeApi:
                 device.state = device.state or {}
                 device.state["error"] = str(exc)
 
-        return self.devices
+        return self.devices.copy()
 
     def enc_remaining_length(self, length: int) -> bytes:
         out = bytearray()
@@ -380,17 +463,9 @@ class OmniBreezeApi:
         body = variable_header + payload
         return bytes([0x10]) + self.enc_remaining_length(len(body)) + body
 
-    def mqtt_subscribe_packet(self, packet_id: int, topics: list[str]) -> bytes:
-        body = packet_id.to_bytes(2, "big")
-
-        for topic in topics:
-            body += self.utf8_field(topic) + b"\x00"
-
-        return bytes([0x82]) + self.enc_remaining_length(len(body)) + body
-
     def mqtt_publish_packet(self, packet_id: int, topic: str, payload: bytes) -> bytes:
         body = self.utf8_field(topic) + packet_id.to_bytes(2, "big") + payload
-        return bytes([0x33]) + self.enc_remaining_length(len(body)) + body
+        return bytes([0x32]) + self.enc_remaining_length(len(body)) + body
 
     def build_payload(
         self,
@@ -413,100 +488,202 @@ class OmniBreezeApi:
 
         return b"\xaa\xaa" + len(body).to_bytes(2, "big") + body
 
-    def send_action(self, device: OmniBreezeDevice, action: str) -> None:
-        if action.startswith("speed:"):
-            speed = int(action.split(":", 1)[1])
-            control_id = 0x001A
-            value = speed
-        else:
-            if action not in ACTIONS:
-                raise OmniBreezeApiError(f"Unknown action: {action}")
-            control_id, value = ACTIONS[action]
+    def _mqtt_packets(self, ws: websocket.WebSocket, deadline: float):
+        """Yield MQTT packets, including packets split across WebSocket messages."""
+        buffer = bytearray()
+        while True:
+            ws.settimeout(remaining_time(deadline))
+            data = ws.recv()
+            if not isinstance(data, bytes) or not data:
+                raise OmniBreezeApiError("MQTT connection closed or sent non-binary data")
+            buffer.extend(data)
 
-        payload = self.build_payload(control_id, value)
+            while len(buffer) >= 2:
+                length = 0
+                for index, digit in enumerate(buffer[1:5], start=1):
+                    length += (digit & 0x7F) << (7 * (index - 1))
+                    if digit < 0x80:
+                        break
+                else:
+                    if len(buffer) >= 5:
+                        raise OmniBreezeApiError("Invalid MQTT remaining length")
+                    break
 
-        device_prefix = f"qd{device.product_key}{device.device_key}"
-        publish_topic = f"q/1/d/{device_prefix}/bus"
-        sub_topics = [
-            f"q/2/d/{device_prefix}/ack_",
-            f"q/2/d/{device_prefix}/bus",
-            f"q/2/d/{device_prefix}/onl_",
-        ]
+                end = index + 1 + length
+                if end > 65536:
+                    raise OmniBreezeApiError("Unexpected MQTT packet size")
+                if len(buffer) < end:
+                    break
+                remaining_time(deadline)
+                yield buffer[0], bytes(buffer[index + 1 : end])
+                del buffer[:end]
 
-        if not self.uid:
-            self.get_auth_header()
-
+    def _publish_controls(
+        self,
+        device: OmniBreezeDevice,
+        controls: list[tuple[int, int | None]],
+        password: str,
+        deadline: float,
+    ) -> None:
         if not self.uid:
             raise OmniBreezeApiError("Could not autodetect UID")
 
-        # client_id = f"qu_{self.uid}_{int(time.time() * 1000)}"
         prefix = f"qu_{self.uid}_"
-
-        # MQTT 3.1.1 brokers commonly limit client IDs to 23 bytes.
-        # Use a random suffix to avoid collisions when HA sends commands
-        # to multiple fans concurrently.
-        remaining = max(1, 23 - len(prefix))
-        suffix = secrets.token_hex(8)[:remaining]
-
-        client_id = prefix + suffix
-        password = self.get_auth_header()
-
+        client_id = prefix + secrets.token_hex(8)[:max(8, 23 - len(prefix))]
+        topic = f"q/1/d/qd{device.product_key}{device.device_key}/bus"
         ws = websocket.create_connection(
             MQTT_URL,
             subprotocols=["mqtt"],
             origin="https://iot-south.netprisma.us:8443",
             sslopt={"cert_reqs": ssl.CERT_REQUIRED},
-            timeout=10,
+            timeout=remaining_time(deadline),
         )
 
         try:
+            ws.settimeout(remaining_time(deadline))
             ws.send_binary(self.mqtt_connect_packet(client_id, password))
+            packets = self._mqtt_packets(ws, deadline)
+            if next(packets) != (0x20, b"\x00\x00"):
+                raise OmniBreezeApiError("MQTT CONNACK rejected")
 
-            data = ws.recv()
-            if isinstance(data, str):
-                data = data.encode()
-
-            if data != b"\x20\x02\x00\x00":
-                raise OmniBreezeApiError(f"MQTT connect failed: {data.hex()}")
-
-            ws.send_binary(self.mqtt_subscribe_packet(1, sub_topics))
-            time.sleep(0.25)
-            ws.send_binary(self.mqtt_publish_packet(8, publish_topic, payload))
-
-            end = time.time() + 5
-            while time.time() < end:
-                try:
-                    ws.settimeout(2)
-                    data = ws.recv()
-                    if isinstance(data, str):
-                        data = data.encode()
-
-                    if data and (data[0] >> 4) == 3:
-                        # For MVP, assume command was accepted if we receive publish traffic.
+            packet_id = secrets.randbelow(65535) + 1
+            for control_id, value in controls:
+                payload = self.build_payload(control_id, value)
+                ws.settimeout(remaining_time(deadline))
+                ws.send_binary(self.mqtt_publish_packet(packet_id, topic, payload))
+                for packet_type, body in packets:
+                    if packet_type == 0x40 and body == packet_id.to_bytes(2, "big"):
+                        _LOGGER.debug(
+                            "MQTT PUBACK matched packet %d for control %#06x on %s",
+                            packet_id, control_id, device.name,
+                        )
                         break
-
-                except (websocket.WebSocketTimeoutException, socket.timeout):
-                    ws.send_binary(b"\xc0\x00")
-
+                    _LOGGER.debug(
+                        "Ignoring MQTT packet %#04x while waiting for PUBACK %d on %s",
+                        packet_type, packet_id, device.name,
+                    )
+                packet_id = packet_id % 65535 + 1
         finally:
+            ws.shutdown()
+
+    def _reported_controls(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        reported = {}
+        for key, resource in REPORT_PROPERTIES.items():
+            value = attrs.get(resource)
+            if key in ("mode", "speed", "countdown"):
+                if type(value) in (str, int):
+                    parsed = self.parse_int(value)
+                    if parsed is not None:
+                        reported[key] = parsed
+            elif str(value).strip().lower() in ("true", "1", "yes", "on", "false", "0", "no", "off"):
+                reported[key] = "on" if self.parse_bool(value) else "off"
+        return reported
+
+    def _verify_controls(
+        self, device: OmniBreezeDevice, expected: dict[str, Any], deadline: float
+    ) -> dict[str, Any]:
+        while True:
+            attrs, _ = self._fetch_business_attributes(device, deadline=deadline)
+            remaining_time(deadline)
+            reported = self._reported_controls(attrs)
+            actual = {key: reported.get(key) for key in expected}
+            _LOGGER.debug(
+                "Command state verification for %s expected %s, reported %s",
+                device.name, expected, actual,
+            )
+            if actual == expected:
+                return reported
+            time.sleep(min(VERIFY_INTERVAL, remaining_time(deadline)))
+
+    def _send_with_retries(
+        self, device: OmniBreezeDevice, action: str, deadline: float
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if action.startswith("speed:"):
+            # Preserve the speed-before-power order even when the cloud's
+            # previous report incorrectly says the fan is already on.
+            controls = [(0x001A, int(action.split(":", 1)[1])), ACTIONS["on"]]
+        else:
+            controls = [ACTIONS[action]]
+
+        expected = {}
+        for control_id, value in controls:
+            key, fixed_value = CONTROL_PROPERTIES[control_id]
+            expected[key] = fixed_value if value is None else value
+
+        start = time.monotonic()
+        attempts = 0
+        reason = "command deadline reached"
+        for attempt in range(1, self.command_attempts + 1):
+            if time.monotonic() >= deadline:
+                break
+            attempts = attempt
+            _LOGGER.debug(
+                "Command %s on %s attempt %d/%d", action, device.name, attempt, self.command_attempts
+            )
+            phase = "authentication"
             try:
-                ws.send_binary(b"\xe0\x00")
-            except Exception:
-                pass
-            ws.close()
-    def send_action_with_optional_mute(
-        self,
-        device: OmniBreezeDevice,
-        action: str,
-        auto_mute: bool = True,
-    ) -> None:
-        """Send a fan command, then optionally turn the fan beep/sound off.
+                password = self.get_auth_header(min(AUTH_TIMEOUT, remaining_time(deadline)))
+                phase = "MQTT acknowledgment"
+                self._publish_controls(
+                    device, controls, password, min(deadline, time.monotonic() + MQTT_TIMEOUT)
+                )
+                phase = "state verification"
+                reported = self._verify_controls(
+                    device, expected, min(deadline, time.monotonic() + VERIFY_TIMEOUT)
+                )
+            except (TimeoutError, websocket.WebSocketTimeoutException, httpx.TimeoutException):
+                reason = f"{phase} timed out"
+            except (OmniBreezeApiError, OSError, websocket.WebSocketException, httpx.HTTPError, ValueError) as exc:
+                # Exception text can contain vendor response bodies or headers.
+                reason = f"{phase} failed ({type(exc).__name__})"
+            else:
+                _LOGGER.debug(
+                    "Command %s on %s confirmed on attempt %d in %.2fs",
+                    action, device.name, attempt, time.monotonic() - start,
+                )
+                return expected, reported
 
-        This keeps normal fan controls quiet after the first command.
-        We intentionally do not auto-mute sound_off itself.
-        """
-        self.send_action(device, action)
+            _LOGGER.debug("Command %s on %s attempt %d: %s", action, device.name, attempt, reason)
+            if attempt < self.command_attempts and time.monotonic() < deadline:
+                time.sleep(max(0, min(0.15 * attempt, MAX_RETRY_DELAY, deadline - time.monotonic())))
 
-        if auto_mute and action != "sound_off":
-            time.sleep(0.35)
-            self.send_action(device, "sound_off")
+        elapsed = time.monotonic() - start
+        _LOGGER.debug(
+            "Command %s on %s failed after %d attempt(s) in %.2fs: %s",
+            action, device.name, attempts, elapsed, reason,
+        )
+        raise OmniBreezeCommandError(
+            f"OmniBreeze could not confirm {action} after {attempts} attempt(s) in {elapsed:.1f}s: {reason}"
+        )
+
+    def send_action(
+        self, device: OmniBreezeDevice, action: str, deadline: float, mute: bool = False
+    ) -> dict[str, Any]:
+        """Run a device command in the executor and return reported control values."""
+        if mute and (device.state or {}).get("sound") == "on" and (
+            action.startswith("speed:") or action.startswith("osc_")
+        ):
+            self._mute_if_possible(device, deadline)
+
+        verified, reported = self._send_with_retries(device, action, deadline)
+        if (
+            mute
+            and deadline - time.monotonic() > MUTE_TIMEOUT
+            and reported.get("sound") == "on"
+            and (
+                action == "on" or action.startswith("speed:")
+                or (action == "off" and (device.state or {}).get("power") == "off")
+            )
+        ):
+            verified.update(self._mute_if_possible(device, deadline))
+        return verified
+
+    def _mute_if_possible(self, device: OmniBreezeDevice, deadline: float) -> dict[str, Any]:
+        try:
+            verified, _ = self._send_with_retries(
+                device, "sound_off", min(deadline, time.monotonic() + MUTE_TIMEOUT)
+            )
+            return verified
+        except OmniBreezeCommandError:
+            # A convenience mute must not block or fail the requested control.
+            return {}

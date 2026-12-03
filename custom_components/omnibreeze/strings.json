@@ -26,7 +26,11 @@
         "title": "OmniBreeze options",
         "description": "Adjust how the OmniBreeze fans are exposed in Home Assistant.",
         "data": {
-          "fan_speed_count": "Fan speed count"
+          "fan_speed_count": "Fan speed count",
+          "command_attempts": "Maximum command attempts"
+        },
+        "data_description": {
+          "command_attempts": "Total sends per command, including the first attempt (1–10)."
         }
       }
     }

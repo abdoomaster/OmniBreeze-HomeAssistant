@@ -9,11 +9,13 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .api import OmniBreezeApi
 from .const import (
+    CONF_COMMAND_ATTEMPTS,
     CONF_EMAIL,
     CONF_PASSWORD,
     CONF_USER_DOMAIN,
     CONF_USER_DOMAIN_SECRET,
     CONF_FAN_SPEED_COUNT,
+    DEFAULT_COMMAND_ATTEMPTS,
     DEFAULT_USER_DOMAIN,
     DEFAULT_FAN_SPEED_COUNT,
     DOMAIN,
@@ -31,6 +33,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         password=entry.data[CONF_PASSWORD],
         user_domain=entry.data.get(CONF_USER_DOMAIN, DEFAULT_USER_DOMAIN),
         user_domain_secret=entry.data[CONF_USER_DOMAIN_SECRET],
+        command_attempts=entry.options.get(CONF_COMMAND_ATTEMPTS, DEFAULT_COMMAND_ATTEMPTS),
     )
 
     async def async_update_data():
@@ -58,7 +61,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "fan_speed_count": fan_speed_count,
     }
 
-    # Reload the entry when its options change so a new speed count takes effect.
+    # Reload the entry so its new options take effect.
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

@@ -6,7 +6,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .command import async_send_command
 from .const import DOMAIN
+
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
@@ -55,17 +58,7 @@ class OmniBreezeSoundSwitch(CoordinatorEntity, SwitchEntity):
         return state.get("sound") == "on"
 
     async def async_turn_on(self, **kwargs) -> None:
-        await self.hass.async_add_executor_job(
-            self.api.send_action,
-            self.device,
-            "sound_on",
-        )
-        await self.coordinator.async_request_refresh()
+        await async_send_command(self, "sound_on")
 
     async def async_turn_off(self, **kwargs) -> None:
-        await self.hass.async_add_executor_job(
-            self.api.send_action,
-            self.device,
-            "sound_off",
-        )
-        await self.coordinator.async_request_refresh()
+        await async_send_command(self, "sound_off")
